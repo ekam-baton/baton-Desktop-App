@@ -48,7 +48,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: baton-desktop-linux
-          path: desktop-ui/src-tauri/target/release/bundle/
+          path: target/release/bundle/
+          if-no-files-found: error
 
   build-tauri-windows:
     name: Build Desktop Hub (Windows .exe)
@@ -74,7 +75,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: baton-desktop-windows
-          path: desktop-ui/src-tauri/target/release/bundle/
+          path: target/release/bundle/
+          if-no-files-found: error
 
   build-tauri-macos:
     name: Build Desktop Hub (macOS .app & .dmg)
@@ -100,7 +102,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: baton-desktop-macos
-          path: desktop-ui/src-tauri/target/release/bundle/
+          path: target/release/bundle/
+          if-no-files-found: error
 
   publish-release:
     name: Publish Release Assets
@@ -117,9 +120,12 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            baton-desktop-linux/**
-            baton-desktop-windows/**
-            baton-desktop-macos/**
+            baton-desktop-linux/**/*.deb
+            baton-desktop-linux/**/*.AppImage
+            baton-desktop-windows/**/*.exe
+            baton-desktop-windows/**/*.msi
+            baton-desktop-macos/**/*.dmg
+            baton-desktop-macos/**/*.tar.gz
           draft: false
           prerelease: false
         env:
