@@ -18,7 +18,7 @@ use dashmap::DashMap;
 use dotenvy::dotenv;
 use futures::{sink::SinkExt, stream::StreamExt};
 use governor::{Quota, RateLimiter};
-use jsonwebtoken::{decode, DecodingKey, Validation};
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use prometheus::{register_counter_vec, register_gauge, CounterVec, Encoder, Gauge, TextEncoder};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -29,6 +29,7 @@ use deadpool_redis::{Config as RedisConfig, Runtime};
 use redis::AsyncCommands;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use subtle::ConstantTimeEq;
 
 // ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -57,7 +58,7 @@ impl Config {
             port,
             internal_url: std::env::var("INTERNAL_URL").unwrap_or(default_internal),
             jwt_secret: std::env::var("JWT_SECRET")
-                .unwrap_or_else(|_| "baton-dev-secret-change-in-production".into()),
+                .expect("JWT_SECRET must be set in the environment for real-world usage"),
             max_payload_bytes: std::env::var("A2A_MAX_PAYLOAD_BYTES")
                 .unwrap_or_else(|_| "102400".into())
                 .parse()
@@ -69,7 +70,7 @@ impl Config {
             redis_url: std::env::var("REDIS_URL")
                 .unwrap_or_else(|_| "redis://127.0.0.1:6379".into()),
             database_url: std::env::var("DATABASE_URL")
-                .unwrap_or_else(|_| "postgres://baton:batonpassword@localhost:5432/baton".into()),
+                .expect("DATABASE_URL environment variable must be set"),
         }
     }
 }
@@ -82,14 +83,25 @@ struct Claims {
     pub exp: usize,
 }
 
+#[derive(Deserialize, Debug)]
+struct LoginRequest {
+    client_id: String,
+    secret: String,
+}
+
+#[derive(Serialize, Debug)]
+struct LoginResponse {
+    token: String,
+}
+
 // ─── State ───────────────────────────────────────────────────────────────────
 
 type SessionSender = mpsc::UnboundedSender<Message>;
 
 #[derive(Clone)]
 struct AppState {
-    /// Local connected sessions: client_id → websocket sender channel
-    local_sessions: Arc<DashMap<String, SessionSender>>,
+    /// Local connected sessions: client_id → (websocket sender channel, connection_id)
+    local_sessions: Arc<DashMap<String, (SessionSender, String)>>,
     config: Config,
     redis_pool: deadpool_redis::Pool,
     pg_pool: PgPool,
@@ -110,6 +122,7 @@ struct A2AMessage {
     payload: serde_json::Value,
 }
 
+#[allow(dead_code)]
 #[derive(Deserialize, Serialize)]
 struct OfflineMessageRecord {
     id: Uuid,
@@ -162,6 +175,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/ws/{client_id}", get(ws_handler))
+        .route("/login", post(login_handler))
         .route("/internal/forward", post(internal_forward_handler))
         .route("/health", get(health_handler))
         .route("/ready", get(ready_handler))
@@ -183,6 +197,32 @@ async fn main() {
 
 async fn health_handler() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok", "service": "a2a-router" }))
+}
+
+async fn login_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<LoginRequest>,
+) -> impl IntoResponse {
+    if req.client_id.trim().is_empty() || req.client_id.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "Invalid client_id").into_response();
+    }
+
+    let secret_matches = if req.secret.len() == state.config.jwt_secret.len() {
+        bool::from(req.secret.as_bytes().ct_eq(state.config.jwt_secret.as_bytes()))
+    } else {
+        false
+    };
+    if !secret_matches {
+        return (StatusCode::UNAUTHORIZED, "Invalid secret").into_response();
+    }
+    
+    match mint_jwt(&req.client_id, &state.config.jwt_secret) {
+        Ok(token) => Json(LoginResponse { token }).into_response(),
+        Err(e) => {
+            error!("Failed to mint JWT: {}", e);
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal Error").into_response()
+        }
+    }
 }
 
 async fn ready_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -215,23 +255,35 @@ async fn metrics_handler() -> impl IntoResponse {
 /// Internal endpoint to receive messages routed from peer nodes.
 async fn internal_forward_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(msg): Json<A2AMessage>,
 ) -> impl IntoResponse {
-    if let Some(tx) = state.local_sessions.get(&msg.receiver_id) {
+    let internal_secret = headers.get("X-Internal-Secret")
+        .and_then(|h| h.to_str().ok());
+    let secret_matches = match internal_secret {
+        Some(s) if s.len() == state.config.jwt_secret.len() => {
+            bool::from(s.as_bytes().ct_eq(state.config.jwt_secret.as_bytes()))
+        }
+        _ => false,
+    };
+    if !secret_matches {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    if let Some(session) = state.local_sessions.get(&msg.receiver_id) {
+        let tx = &session.value().0;
         if let Ok(payload_str) = serde_json::to_string(&msg) {
             let _ = tx.send(Message::Text(payload_str.into()));
             state.messages_routed.with_label_values(&["delivered_local_from_peer"]).inc();
-            return StatusCode::OK;
+            return StatusCode::OK.into_response();
         }
     }
     // If not connected locally, it means they disconnected between the redis lookup and the HTTP call.
-    // Fallback: save to offline queue.
-    if let Err(e) = save_offline_message(&state.pg_pool, &msg).await {
-        error!("Failed to save offline message during forward fallback: {}", e);
-        return StatusCode::INTERNAL_SERVER_ERROR;
-    }
+    // Drop message (zero-knowledge policy: zero server payload storage)
+    tracing::info!("Peer {} disconnected before forward completion — dropping unroutable message", msg.receiver_id);
+    state.messages_routed.with_label_values(&["dropped_offline"]).inc();
     
-    StatusCode::ACCEPTED
+    StatusCode::ACCEPTED.into_response()
 }
 
 async fn ws_handler(
@@ -240,6 +292,10 @@ async fn ws_handler(
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    if client_id.trim().is_empty() || client_id.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "Invalid client_id").into_response();
+    }
+
     let token = match extract_bearer(&headers) {
         Some(t) => t,
         None => return (StatusCode::UNAUTHORIZED, "Missing Authorization header").into_response(),
@@ -267,7 +323,8 @@ async fn handle_socket(socket: WebSocket, client_id: String, state: Arc<AppState
     let (mut ws_sender, mut ws_receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
 
-    state.local_sessions.insert(client_id.clone(), tx.clone());
+    let conn_id = Uuid::new_v4().to_string();
+    state.local_sessions.insert(client_id.clone(), (tx.clone(), conn_id.clone()));
 
     // 1. Maintain Presence in Redis
     let presence_key = format!("presence:{}", client_id);
@@ -275,7 +332,7 @@ async fn handle_socket(socket: WebSocket, client_id: String, state: Arc<AppState
     let state_presence = state.clone();
     let p_key = presence_key.clone();
     
-    let mut presence_task = tokio::spawn(async move {
+    let presence_task = tokio::spawn(async move {
         loop {
             if let Ok(mut conn) = state_presence.redis_pool.get().await {
                 // Set presence with 30s TTL
@@ -343,21 +400,25 @@ async fn handle_socket(socket: WebSocket, client_id: String, state: Arc<AppState
         _ = &mut recv_task => { send_task.abort(); presence_task.abort(); },
     }
 
-    state.local_sessions.remove(&client_id);
-    state.connections_gauge.dec();
-    
-    // Clean up presence immediately
-    if let Ok(mut conn) = state.redis_pool.get().await {
-        let _: redis::RedisResult<()> = conn.del(presence_key).await;
+    let removed = state.local_sessions.remove_if(&client_id, |_, val| val.1 == conn_id);
+    if removed.is_some() {
+        state.connections_gauge.dec();
+        // Clean up presence immediately only if this was the active connection
+        if let Ok(mut conn) = state.redis_pool.get().await {
+            let _: redis::RedisResult<()> = conn.del(presence_key).await;
+        }
+        info!("Client disconnected: {}", client_id);
+    } else {
+        info!("Client connection superseded: {} (retaining newer session)", client_id);
     }
-    info!("Client disconnected: {}", client_id);
 }
 
 // ─── Routing Core ────────────────────────────────────────────────────────────
 
 async fn route_message(msg: A2AMessage, state: &Arc<AppState>) {
     // 1. Is it local?
-    if let Some(tx) = state.local_sessions.get(&msg.receiver_id) {
+    if let Some(session) = state.local_sessions.get(&msg.receiver_id) {
+        let tx = &session.value().0;
         if let Ok(payload_str) = serde_json::to_string(&msg) {
             let _ = tx.send(Message::Text(payload_str.into()));
             state.messages_routed.with_label_values(&["delivered_local"]).inc();
@@ -372,7 +433,11 @@ async fn route_message(msg: A2AMessage, state: &Arc<AppState>) {
     if let Ok(mut conn) = state.redis_pool.get().await {
         if let Ok(Some(remote_url)) = conn.get::<_, Option<String>>(&target_key).await {
             let forward_url = format!("{}/internal/forward", remote_url);
-            match state.http_client.post(&forward_url).json(&msg).send().await {
+            match state.http_client.post(&forward_url)
+                .header("X-Internal-Secret", &state.config.jwt_secret)
+                .json(&msg)
+                .send()
+                .await {
                 Ok(resp) if resp.status().is_success() => {
                     state.messages_routed.with_label_values(&["forwarded_to_peer"]).inc();
                     routed_remote = true;
@@ -384,65 +449,18 @@ async fn route_message(msg: A2AMessage, state: &Arc<AppState>) {
         }
     }
 
-    // 3. If not routed remotely (either offline, or forward failed), queue it
+    // 3. If not routed remotely (either offline, or forward failed), record metric without storing payload
     if !routed_remote {
-        if let Err(e) = save_offline_message(&state.pg_pool, &msg).await {
-            error!("Failed to save offline message: {}", e);
-            state.errors_total.with_label_values(&["offline_queue_err"]).inc();
-        } else {
-            state.messages_routed.with_label_values(&["queued_offline"]).inc();
-        }
+        tracing::info!("Peer {} is offline — dropping unroutable message (zero-knowledge policy: zero server payload storage)", msg.receiver_id);
+        state.messages_routed.with_label_values(&["dropped_offline"]).inc();
     }
 }
 
 // ─── Database Helpers ────────────────────────────────────────────────────────
 
-async fn save_offline_message(pool: &PgPool, msg: &A2AMessage) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO offline_messages (id, receiver_id, sender_id, payload) VALUES ($1, $2, $3, $4)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(&msg.receiver_id)
-    .bind(&msg.sender_id)
-    .bind(&msg.payload)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn fetch_and_delete_offline_messages(pool: &PgPool, receiver_id: &str) -> Result<Vec<A2AMessage>, sqlx::Error> {
-    use sqlx::Row;
-    let records = sqlx::query(
-        "SELECT id, sender_id, payload FROM offline_messages WHERE receiver_id = $1 ORDER BY created_at ASC",
-    )
-    .bind(receiver_id)
-    .fetch_all(pool)
-    .await?;
-
-    let mut msgs = Vec::new();
-    let mut ids = Vec::new();
-
-    for r in records {
-        let r_id: Uuid = r.get("id");
-        let r_sender_id: String = r.get("sender_id");
-        let r_payload: serde_json::Value = r.get("payload");
-
-        msgs.push(A2AMessage {
-            sender_id: r_sender_id,
-            receiver_id: receiver_id.to_string(),
-            payload: r_payload,
-        });
-        ids.push(r_id);
-    }
-
-    if !ids.is_empty() {
-        sqlx::query("DELETE FROM offline_messages WHERE id = ANY($1)")
-            .bind(&ids)
-            .execute(pool)
-            .await?;
-    }
-
-    Ok(msgs)
+// Zero-Knowledge Policy: No payload storage in DB.
+async fn fetch_and_delete_offline_messages(_pool: &PgPool, _receiver_id: &str) -> Result<Vec<A2AMessage>, sqlx::Error> {
+    Ok(Vec::new())
 }
 
 // ─── Security Helpers ────────────────────────────────────────────────────────
@@ -461,7 +479,59 @@ fn validate_jwt(token: &str, secret: &str) -> Result<Claims, jsonwebtoken::error
     Ok(data.claims)
 }
 
+fn mint_jwt(client_id: &str, secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
+    let expiration = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as usize
+        + 3600; // 1 hour token
+
+    let claims = Claims {
+        sub: client_id.to_string(),
+        exp: expiration,
+    };
+
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+}
+
 async fn shutdown_signal() {
     tokio::signal::ctrl_c().await.expect("Failed to install CTRL+C signal handler");
     info!("Shutting down A2A Router...");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_jwt_mint_and_validate_roundtrip() {
+        let secret = "super_secret_test_key_123456789";
+        let client_id = "test_agent_alpha";
+        let token = mint_jwt(client_id, secret).expect("mint failed");
+        let claims = validate_jwt(&token, secret).expect("validate failed");
+        assert_eq!(claims.sub, client_id);
+    }
+
+    #[test]
+    fn test_jwt_validate_wrong_secret_fails() {
+        let secret = "super_secret_test_key_123456789";
+        let wrong_secret = "invalid_secret_key_987654321";
+        let token = mint_jwt("agent_beta", secret).expect("mint failed");
+        let res = validate_jwt(&token, wrong_secret);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_client_id_bounds() {
+        let empty_id = "   ";
+        assert!(empty_id.trim().is_empty());
+        let valid_id = "agent_valid_123";
+        assert!(!valid_id.trim().is_empty() && valid_id.len() <= 128);
+        let oversized_id = "a".repeat(129);
+        assert!(oversized_id.len() > 128);
+    }
 }

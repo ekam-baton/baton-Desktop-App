@@ -1,7 +1,8 @@
 [workspace]
 members = [
     "mcp-connector",
-    "a2a-router", "baton-tester",
+    "a2a-router",
+    "desktop-ui/src-tauri"
 ]
 resolver = "2"
 
@@ -49,7 +50,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 # Database
-sqlx = { version = "0.8", features = ["postgres", "runtime-tokio", "migrate", "uuid"] }
+sqlx = { version = "0.8", features = ["postgres", "sqlite", "any", "runtime-tokio", "migrate", "uuid"] }
 redis = { version = "0.27", features = ["tokio-comp", "json"] }
 deadpool-redis = "0.18"
 
@@ -73,3 +74,11 @@ mdns-sd = "0.11"
 qrcode = "0.14"
 image = { version = "0.25", default-features = false, features = ["png"] }
 base64 = "0.22"
+
+# WebAssembly tool sandboxing (Pillar 4 — Wasm MCP Sandbox)
+wasmtime = { version = "17.0", features = ["cranelift"] }
+wasmtime-wasi = "17.0"
+wasi-common = "17.0"
+
+# DLP regex engine (Pillar 5 — Data Loss Prevention)
+regex = "1"
